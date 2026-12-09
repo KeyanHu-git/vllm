@@ -90,6 +90,8 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_ancestor_masks: torch.Tensor | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -266,6 +268,8 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_output=self.softmax_segm_output,
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
+            spec_tree_parents=common_attn_metadata.spec_tree_parents,
+            spec_tree_ancestor_masks=common_attn_metadata.spec_tree_ancestor_masks,
         )
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
@@ -352,6 +356,7 @@ class TritonAttentionBackend(AttentionBackend):
         return block_size % 16 == 0
 
     forward_includes_kv_cache_update: bool = False
+    supports_spec_tree_verify: ClassVar[bool] = True
 
     @classmethod
     def supports_non_causal(cls) -> bool:
@@ -598,6 +603,10 @@ class TritonAttentionImpl(AttentionImpl):
                     "tensor-descriptor path is XPU-only."
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
+        self._tree_k_scratch: torch.Tensor | None = None
+        self._tree_v_scratch: torch.Tensor | None = None
+        self._tree_key_cache_ref: torch.Tensor | None = None
+        self._tree_value_cache_ref: torch.Tensor | None = None
 
     def forward(
         self,
@@ -717,6 +726,56 @@ class TritonAttentionImpl(AttentionImpl):
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
+        if attn_metadata.spec_tree_ancestor_masks is not None:
+            if self._is_per_token_head_quant or is_quantized_kv_cache(
+                self.kv_cache_dtype
+            ):
+                raise NotImplementedError(
+                    "Speculative tree verification in TritonAttentionImpl currently "
+                    "requires unquantized FP16/BF16 KV cache."
+                )
+            from vllm.v1.attention.ops.triton_tree_attention import (
+                triton_dual_plane_tree_attention,
+            )
+
+            k_act = key[:num_actual_tokens]
+            v_act = value[:num_actual_tokens]
+            triton_dual_plane_tree_attention(
+                q=query[:num_actual_tokens],
+                k_tree=k_act,
+                v_tree=v_act,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                out=output[:num_actual_tokens],
+                block_table=block_table,
+                query_start_loc=cu_seqlens_q,
+                seq_lens=seqused_k,
+                ancestor_masks=attn_metadata.spec_tree_ancestor_masks,
+                max_query_len=max_seqlen_q,
+                softmax_scale=self.scale,
+                softcap=float(self.logits_soft_cap or 0.0),
+                sliding_window=self.sliding_window,
+            )
+            # Stage contiguous scratch KV for deferred path-only commit after
+            # TreeRejectionSampler selects the winning root-to-leaf path.
+            if (
+                self._tree_k_scratch is None
+                or self._tree_k_scratch.shape[0] < num_actual_tokens
+            ):
+                cap = max(num_actual_tokens, 512)
+                self._tree_k_scratch = torch.empty(
+                    (cap, k_act.shape[1], k_act.shape[2]),
+                    dtype=k_act.dtype,
+                    device=k_act.device,
+                )
+                self._tree_v_scratch = torch.empty_like(self._tree_k_scratch)
+            self._tree_k_scratch[:num_actual_tokens].copy_(k_act)
+            assert self._tree_v_scratch is not None
+            self._tree_v_scratch[:num_actual_tokens].copy_(v_act)
+            self._tree_key_cache_ref = key_cache
+            self._tree_value_cache_ref = value_cache
+            return output
+
         unified_attention(
             q=query[:num_actual_tokens],
             k=key_cache,
@@ -757,6 +816,49 @@ class TritonAttentionImpl(AttentionImpl):
         )
 
         return output
+
+    def allocate_tree_scratch(
+        self, max_num_tokens: int, dtype: torch.dtype, device: torch.device
+    ) -> None:
+        """Pre-allocate fixed-address scratch KV buffers for FULL CUDA graph capture."""
+        self._tree_k_scratch = torch.empty(
+            (max_num_tokens, self.num_kv_heads, self.head_size),
+            dtype=dtype,
+            device=device,
+        )
+        self._tree_v_scratch = torch.empty_like(self._tree_k_scratch)
+
+    def commit_accepted_tree_kv(
+        self,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        accepted_path: torch.Tensor,
+        accepted_path_len: torch.Tensor,
+    ) -> None:
+        """Deferred path-only KV commit: scatter ONLY accepted tree path K/V."""
+        if (
+            self._tree_k_scratch is None
+            or self._tree_v_scratch is None
+            or self._tree_key_cache_ref is None
+            or self._tree_value_cache_ref is None
+        ):
+            return
+        from vllm.v1.attention.ops.triton_tree_attention import (
+            commit_accepted_tree_kv,
+        )
+
+        commit_accepted_tree_kv(
+            k_tree=self._tree_k_scratch,
+            v_tree=self._tree_v_scratch,
+            key_cache=self._tree_key_cache_ref,
+            value_cache=self._tree_value_cache_ref,
+            block_table=block_table,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            accepted_path=accepted_path,
+            accepted_path_len=accepted_path_len,
+        )
 
     def _pth_key_value_caches(
         self, kv_cache: torch.Tensor

@@ -67,6 +67,10 @@ class AttentionBackend(ABC):
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
 
+    # Does this attention backend support speculative tree verification via
+    # CommonAttentionMetadata.spec_tree_parents / spec_tree_ancestor_masks?
+    supports_spec_tree_verify: ClassVar[bool] = False
+
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
@@ -493,6 +497,11 @@ class CommonAttentionMetadata:
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
 
+    # Speculative tree verification parent indices [num_reqs, M] (-1 at root,
+    # 0 <= parent[u] < u) and packed int64 ancestor bitmasks [num_reqs, M].
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_ancestor_masks: torch.Tensor | None = None
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
@@ -563,6 +572,8 @@ class CommonAttentionMetadata:
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
+            spec_tree_parents=maybe_slice_reqs(self.spec_tree_parents),
+            spec_tree_ancestor_masks=maybe_slice_reqs(self.spec_tree_ancestor_masks),
             mamba_prefill_checkpoints=(
                 {
                     row: ckpt

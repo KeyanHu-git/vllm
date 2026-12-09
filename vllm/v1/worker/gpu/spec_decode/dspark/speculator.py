@@ -90,6 +90,42 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
+        # Compact Markov tree state (enabled when dspark_tree_num_drafts is set).
+        self.tree_spec_config = None
+        self.tree_parents_out: torch.Tensor | None = None
+        self.tree_node_scores_out: torch.Tensor | None = None
+        spec_cfg = vllm_config.speculative_config
+        if spec_cfg is not None and spec_cfg.dspark_tree_num_drafts is not None:
+            from vllm.v1.worker.gpu.spec_decode.tree_core import TreeSpecConfig
+
+            k_blk = self._num_draft_positions
+            if k_blk < 2:
+                raise ValueError(
+                    f"DSpark tree speculation requires block_size >= 2, got {k_blk}"
+                )
+            if spec_cfg.dspark_tree_beam_widths is not None:
+                beam_widths = tuple(int(w) for w in spec_cfg.dspark_tree_beam_widths)
+            else:
+                default_widths = [3, 3, 2, 2, 2, 2]
+                beam_widths = tuple(
+                    default_widths[i] if i < len(default_widths) else 2
+                    for i in range(k_blk - 1)
+                )
+            n_tree = int(spec_cfg.dspark_tree_num_drafts)
+            self.tree_spec_config = TreeSpecConfig(
+                enabled=True,
+                tree_num_drafts=n_tree,
+                chain_num_drafts=min(k_blk, n_tree),
+                beam_widths=beam_widths,
+            )
+            chain = torch.arange(-1, n_tree, dtype=torch.int32, device=device)
+            self.tree_parents_out = (
+                chain.unsqueeze(0).repeat(self.max_num_reqs, 1).contiguous()
+            )
+            self.tree_node_scores_out = torch.ones(
+                (self.max_num_reqs, n_tree), dtype=torch.float32, device=device
+            )
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         tp_size = get_tp_group().world_size
@@ -112,7 +148,9 @@ class DSparkSpeculator(DFlashSpeculator):
         comm = tp_group.device_communicator
         lm_head = getattr(self.model, "lm_head", None)
         reason = None
-        if self.draft_logits is not None and self.draft_logits.row_mapping is None:
+        if self.tree_spec_config is not None:
+            reason = "compact Markov tree speculation uses full-vocab draft builder"
+        elif self.draft_logits is not None and self.draft_logits.row_mapping is None:
             reason = "the draft logits cache is replicated"
         elif self.use_acceptance_estimator:
             reason = (
@@ -248,6 +286,44 @@ class DSparkSpeculator(DFlashSpeculator):
         return self.model.markov_embed(prev), None
 
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+        if self.tree_spec_config is not None:
+            from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+                build_compact_markov_tree,
+            )
+
+            k_blk = self._num_draft_positions
+            num_sample = num_reqs * k_blk
+            sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+            base_logits = self.model.compute_draft_logits(sample_hidden)
+            vocab_size = base_logits.shape[-1]
+            base_logits = base_logits.view(num_reqs, k_blk, vocab_size)
+            anchor_ids = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+            proposal = build_compact_markov_tree(
+                base_logits,
+                anchor_ids,
+                self.model.markov_embed,
+                self.model.markov_bias,
+                num_drafts=self.tree_spec_config.tree_num_drafts,
+                beam_widths=self.tree_spec_config.beam_widths,
+                d2t_scatter_index=self._d2t_scatter_index,
+                logit_transform=getattr(
+                    self.model, "apply_output_logit_transform", None
+                ),
+            )
+            n_tree = self.tree_spec_config.tree_num_drafts
+            self.draft_tokens[:num_reqs, :n_tree].copy_(proposal.draft_tokens)
+            assert self.tree_parents_out is not None
+            self.tree_parents_out[:num_reqs, : n_tree + 1].copy_(
+                proposal.parent_indices
+            )
+            if (
+                self.tree_node_scores_out is not None
+                and proposal.node_scores is not None
+            ):
+                self.tree_node_scores_out[:num_reqs, :n_tree].copy_(
+                    proposal.node_scores
+                )
+            return
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return

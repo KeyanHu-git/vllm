@@ -290,5 +290,7 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            spec_tree_parents=input_batch.spec_tree_parents,
+            spec_tree_ancestor_masks=input_batch.spec_tree_ancestor_masks,
         )
         return attn_metadata

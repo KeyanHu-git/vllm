@@ -677,6 +677,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pp_handler: "PPHandler | None" = None,
+        spec_tree_inputs: Any | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
@@ -795,6 +796,16 @@ class ModelCudaGraphManager(CudaGraphManager):
                 assert self.ubatch_runner is not None
                 input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
                 input_block_tables = block_tables.get_dummy_block_tables(num_reqs)
+                ubatch_slot_mappings = block_tables.get_dummy_slot_mappings(num_tokens)
+                ubatch_mql = desc.max_query_len or desc.uniform_token_count
+                if (
+                    spec_tree_inputs is not None
+                    and desc.cg_mode == CUDAGraphMode.FULL
+                    and ubatch_mql is not None
+                    and 1 < ubatch_mql <= spec_tree_inputs.num_rows
+                ):
+                    spec_tree_inputs.apply(input_batch, dummy=True)
+                    ubatch_slot_mappings.fill_(PAD_SLOT_ID)
                 set_dcp_capture_context(
                     input_batch,
                     model_state,
@@ -804,7 +815,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 ubatch_state = self.ubatch_runner.prepare(
                     input_batch,
                     input_block_tables,
-                    block_tables.get_dummy_slot_mappings(num_tokens),
+                    ubatch_slot_mappings,
                     desc,
                     for_capture=True,
                 )
@@ -835,6 +846,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                spec_tree_inputs=spec_tree_inputs,
             )
 
             # Capture with dummy rows marked as padding.
@@ -931,6 +943,7 @@ def prepare_inputs_to_capture(
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
+    spec_tree_inputs: Any | None = None,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
@@ -952,6 +965,14 @@ def prepare_inputs_to_capture(
         assert slot_mappings_buffer.shape[1] >= num_tokens
         slot_mappings_buffer.fill_(PAD_SLOT_ID)
         slot_mappings = slot_mappings_buffer[:, :num_tokens]
+    if (
+        spec_tree_inputs is not None
+        and full_cudagraph
+        and max_query_len is not None
+        and 1 < max_query_len <= spec_tree_inputs.num_rows
+    ):
+        spec_tree_inputs.apply(input_batch, dummy=True)
+        slot_mappings.fill_(PAD_SLOT_ID)
     slot_mappings_by_layer = build_slot_mappings_by_layer(
         slot_mappings, kv_cache_config
     )

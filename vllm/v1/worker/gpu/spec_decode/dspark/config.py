@@ -34,6 +34,8 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     )
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
+        "dspark_tree_num_drafts",
+        "dspark_tree_beam_widths",
         "draft_lm_head_quantization",
     }
     uses_separate_workspace_lane = True
@@ -128,6 +130,16 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
 
     @classmethod
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
+        if spec.dspark_tree_num_drafts is not None:
+            if spec.num_speculative_tokens is None:
+                spec.num_speculative_tokens = spec.dspark_tree_num_drafts
+            elif spec.num_speculative_tokens != spec.dspark_tree_num_drafts:
+                raise ValueError(
+                    "When dspark_tree_num_drafts is set, num_speculative_tokens "
+                    f"({spec.num_speculative_tokens}) must match "
+                    f"dspark_tree_num_drafts ({spec.dspark_tree_num_drafts})."
+                )
+            return
         if spec.num_speculative_tokens is None:
             # DSpark's parallel width is independent of MTP stages.
             hf_config = spec.draft_model_config.hf_config
@@ -192,10 +204,39 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 )
             check_draft_lm_head_quantization(spec)
 
+        if spec.dspark_tree_num_drafts is not None:
+            from vllm.v1.worker.gpu.spec_decode.tree_core import MAX_TREE_DRAFTS
+
+            if spec.enable_adaptive_verification:
+                raise ValueError(
+                    "Combining dspark_tree_num_drafts with "
+                    "enable_adaptive_verification=True is not yet supported."
+                )
+            if spec.dspark_draft_topk is not None:
+                raise ValueError(
+                    "dspark_tree_num_drafts cannot be combined with dspark_draft_topk."
+                )
+            if not (1 <= spec.dspark_tree_num_drafts <= MAX_TREE_DRAFTS):
+                raise ValueError(
+                    f"dspark_tree_num_drafts must be in [1, {MAX_TREE_DRAFTS}], "
+                    f"got {spec.dspark_tree_num_drafts}"
+                )
+
         assert spec.target_model_config is not None
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens
         )
+
+    @property
+    def num_query_tokens(self) -> int:
+        if self.spec_config.dspark_tree_num_drafts is not None:
+            hf_config = self.spec_config.draft_model_config.hf_config
+            block_size = getattr(hf_config, "block_size", None)
+            if block_size is None:
+                block_size = getattr(hf_config, "dspark_block_size", None)
+            if block_size is not None:
+                return int(block_size) + (0 if self.sample_from_anchor else 1)
+        return super().num_query_tokens
 
     @property
     def sample_from_anchor(self) -> bool:
@@ -205,9 +246,11 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         return bool(getattr(hf_config, "sample_from_anchor", True))
 
     def hash_factors(self) -> list[Any]:
-        # Adaptive verification and draft TP both change the draft graph.
+        # Adaptive verification, tree speculation, and draft TP change the draft graph.
         return [
             self.spec_config.enable_adaptive_verification,
+            self.spec_config.dspark_tree_num_drafts,
+            self.spec_config.dspark_tree_beam_widths,
             self.spec_config.draft_tensor_parallel_size,
         ]
 
