@@ -210,6 +210,41 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+def validate_spec_tree_backends(
+    attn_groups: list[list[Any]],
+    target_attn_layer_names: set[str] | None,
+) -> None:
+    """Fail closed when a targeted attention backend cannot verify spec trees.
+
+    Tree speculation writes candidate KV into backend-managed scratch planes
+    and replays ancestor-masked attention; a backend without
+    `supports_spec_tree_verify` would silently produce stale or polluted KV
+    instead of correct verification. Reject unsupported combinations at
+    initialization (fail closed) rather than at first tree-verify step.
+    """
+    for groups in attn_groups:
+        for group in groups:
+            group_target_layers = (
+                [
+                    name
+                    for name in group.layer_names
+                    if name in target_attn_layer_names
+                ]
+                if target_attn_layer_names is not None
+                else list(group.layer_names)
+            )
+            if not group_target_layers:
+                continue
+            if not getattr(group.backend, "supports_spec_tree_verify", False):
+                raise ValueError(
+                    f"Attention backend {group.backend.__name__} does not "
+                    "support speculative tree verification "
+                    "(supports_spec_tree_verify=False). Pass "
+                    "`--attention-backend TRITON_ATTN` for DSpark tree "
+                    "speculation."
+                )
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -914,6 +949,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.spec_tree_inputs is not None:
             static_ctx = self.compilation_config.static_forward_context
             self._tree_attn_layers = []
+            validate_spec_tree_backends(self.attn_groups, target_attn_layer_names)
             for group_idx, groups in enumerate(self.attn_groups):
                 for group in groups:
                     group_target_layers = (
@@ -927,14 +963,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                     if not group_target_layers:
                         continue
-                    if not getattr(group.backend, "supports_spec_tree_verify", False):
-                        raise ValueError(
-                            f"Attention backend {group.backend.__name__} does not "
-                            "support speculative tree verification "
-                            "(supports_spec_tree_verify=False). Pass "
-                            "`--attention-backend TRITON_ATTN` for DSpark tree "
-                            "speculation."
-                        )
                     for layer_name in group_target_layers:
                         layer = static_ctx.get(layer_name)
                         if layer is not None and hasattr(layer, "impl"):
