@@ -1762,7 +1762,6 @@ def _score_candidate_edges_ref(
     calib_slope: torch.Tensor,
     calib_intercepts: torch.Tensor,
     cell_offset_by_req: torch.Tensor | None = None,
-    inv_temp_by_req: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact PyTorch reference oracle for tree edge calibration (test-only)."""
     import torch.nn.functional as F
@@ -1770,13 +1769,7 @@ def _score_candidate_edges_ref(
     valid = torch.isfinite(topv)
     log_q = torch.where(valid, topv, torch.full_like(topv, -1.0)).clamp_max(0.0)
     one_minus_q = (-torch.expm1(log_q)).clamp_min(1.0e-38)
-    feat = log_q - torch.log(one_minus_q)
-    if inv_temp_by_req is not None:
-        it = inv_temp_by_req.to(torch.float32)
-        while it.ndim < topv.ndim:
-            it = it.unsqueeze(-1)
-        feat = feat * it
-    feat = feat.clamp(-12.0, 12.0)
+    feat = (log_q - torch.log(one_minus_q)).clamp(-12.0, 12.0)
     feat = torch.where(valid, feat, torch.zeros_like(feat))
 
     ranks = torch.arange(
@@ -1829,7 +1822,6 @@ def _calibrate_and_permute_tree_ref(
     d2t_scatter_index: torch.Tensor | None = None,
     *,
     cell_offset_by_req: torch.Tensor | None = None,
-    inv_temp_by_req: torch.Tensor | None = None,
 ):
     """Exact PyTorch reference oracle for post-selection calibration & permutation."""
     from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
@@ -1855,7 +1847,6 @@ def _calibrate_and_permute_tree_ref(
             calib_slope,
             calib_intercepts,
             cell_offset_by_req=cell_offset_by_req,
-            inv_temp_by_req=inv_temp_by_req,
         )
         cell_base += k_ch
         if depth_idx == 0:
@@ -3419,8 +3410,8 @@ def test_tree_irls_zero_label_recovery_and_cross_bank_censored_decay(monkeypatch
 
 
 @requires_cuda
-def test_tree_irls_fp32_saturation_non_collapse_and_two_bank_inv_temp():
-    """FP32 sigmoid saturation cannot collapse slope; 2-bank & 1/T match oracle."""
+def test_tree_irls_fp32_saturation_non_collapse_and_two_bank_routing():
+    """FP32 sigmoid saturation cannot collapse slope; 2-bank uses unscaled logit(q)."""
     from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
         OnlineAcceptanceEstimator,
     )
@@ -3497,7 +3488,6 @@ def test_tree_irls_fp32_saturation_non_collapse_and_two_bank_inv_temp():
     cell_off = torch.tensor(
         [0, base_cells, base_cells], dtype=torch.int32, device=device
     )
-    inv_temp = torch.tensor([1.0, 5.0, 1.0 / 1.5], dtype=torch.float32, device=device)
     temps = torch.tensor([0.0, 0.2, 1.5], dtype=torch.float32, device=device)
 
     prop_gpu = _calibrate_and_permute_tree_triton(
@@ -3521,7 +3511,6 @@ def test_tree_irls_fp32_saturation_non_collapse_and_two_bank_inv_temp():
         intercepts,
         step_specs,
         cell_offset_by_req=cell_off,
-        inv_temp_by_req=inv_temp,
     )
     assert prop_gpu.node_features is not None and prop_gpu.node_edge_preds is not None
     assert float(prop_gpu.node_features.abs().max().item()) <= 12.0 + 1e-5

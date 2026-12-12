@@ -2215,3 +2215,68 @@ def test_assign_draft_token_budget_kernel_sanitizes_nan_and_neg_zero():
     )
     assert int(caps.sum().item()) == 1
     assert (caps >= 0).all() and (caps <= 2).all()
+
+
+def test_cost_surface_2d_col_row_col_interpolation_preserves_plateaus_and_sparse_brackets():
+    """Col->Row->Col interp honors same-graph B columns and row-created brackets."""
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import build_cost_surface_2d
+
+    # 1. Sparse bracket case: (B=1, T=8) comes from row interp (9.0), which then
+    # brackets (B=2, T=8) between (1,8)=9 and (3,8)=11 to yield [9, 10, 11].
+    sparse_pts = [(1, 4, 5.0), (1, 12, 13.0), (2, 4, 6.0), (3, 8, 11.0)]
+    sparse_samples = [
+        StepTimingSample(
+            forward_ms=ms,
+            drafter_ms=0.5,
+            num_target_tokens=t,
+            num_reqs=b,
+            full_cudagraph=True,
+            context_len=64,
+            skip_drafts=False,
+        )
+        for b, t, ms in sparse_pts
+    ]
+    s_sparse = build_cost_surface_2d(
+        sparse_samples,
+        np.full(4, 0.5, dtype=np.float64),
+        max_num_reqs=3,
+        cudagraph_limit=16,
+    )
+    assert s_sparse is not None
+    t8_col = s_sparse.base_grid_ms[:, list(s_sparse.token_grid).index(8.0)]
+    assert np.allclose(t8_col, [9.0, 10.0, 11.0], atol=1e-6)
+
+    # 2. Same-CUDA-graph plateau case: T=112 has dense B probes (7, 21) at ~10.78ms
+    # while B=8 is only probed at T=16 (10.0ms) and T=128 (10.80ms). Col-first interp
+    # must anchor (B=8, T=112) to the measured T=112 column (~10.78ms), not draw a
+    # linear ramp (~10.69ms) from T=16 to T=128.
+    plateau_pts = [
+        (8, 16, 10.00),
+        (7, 112, 10.78),
+        (21, 112, 10.85),
+        (8, 128, 10.80),
+        (22, 128, 10.88),
+    ]
+    plateau_samples = [
+        StepTimingSample(
+            forward_ms=ms,
+            drafter_ms=3.0,
+            num_target_tokens=t,
+            num_reqs=b,
+            full_cudagraph=True,
+            context_len=64,
+            skip_drafts=False,
+        )
+        for b, t, ms in plateau_pts
+    ]
+    s_plat = build_cost_surface_2d(
+        plateau_samples,
+        np.full(23, 3.0, dtype=np.float64),
+        max_num_reqs=22,
+        cudagraph_limit=128,
+    )
+    assert s_plat is not None
+    v_112 = float(s_plat.estimate_verify_ms(8, 8, 104, 64.0)[-1])
+    v_128 = float(s_plat.estimate_verify_ms(8, 8, 120, 64.0)[-1])
+    assert v_112 == pytest.approx(10.785, abs=0.01)
+    assert abs(v_128 - v_112) < 0.025

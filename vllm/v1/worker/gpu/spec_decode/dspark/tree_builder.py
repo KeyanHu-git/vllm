@@ -358,7 +358,7 @@ def _calibrate_and_permute_tree_kernel(
     pos_inf = tl.full((), float("inf"), tl.float32)
     neg_inf = tl.full((), float("-inf"), tl.float32)
 
-    # 1. Resolve per-request bank & inverse temperature, and load raw FP32 edge lp.
+    # 1. Resolve per-request greedy/stochastic bank and load raw FP32 edge lp.
     req_state = (
         tl.load(req_idx_ptr + b * req_idx_stride).to(tl.int64) if HAS_REQ_IDX else b
     )
@@ -368,12 +368,8 @@ def _calibrate_and_permute_tree_kernel(
         ).to(tl.float32)
         is_stoch = (req_state >= 0) & (req_temp > 0.0)
         cell_off = tl.where(is_stoch, BASE_NUM_CELLS, 0)
-        inv_temp = tl.where(
-            is_stoch, 1.0 / tl.minimum(tl.maximum(req_temp, 0.15), 4.0), 1.0
-        )
     else:
         cell_off = tl.zeros((), dtype=tl.int32)
-        inv_temp = tl.full((), 1.0, dtype=tl.float32)
 
     raw_lp = tl.load(
         all_raw_edge_lp_ptr + b * stride_raw_b + u, mask=u_mask, other=0.0
@@ -382,7 +378,7 @@ def _calibrate_and_permute_tree_kernel(
     log_q = tl.minimum(tl.where(valid, raw_lp, -1.0), 0.0)
     one_minus_q = tl.maximum(-tldevice.expm1(log_q), 1.0e-38)
     feat = tl.minimum(
-        tl.maximum((log_q - tl.log(one_minus_q)) * inv_temp, -MAX_LOG_ODDS),
+        tl.maximum(log_q - tl.log(one_minus_q), -MAX_LOG_ODDS),
         MAX_LOG_ODDS,
     )
     feat = tl.where(valid, feat, 0.0)

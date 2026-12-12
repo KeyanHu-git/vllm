@@ -519,6 +519,8 @@ def build_cost_surface_2d(
         )
     )
     num_r, num_c = grid.shape
+    for c in range(num_c):
+        _interp_interior(req_grid, grid[:, c])
     for r in range(num_r):
         _interp_interior(tok_grid, grid[r])
     for c in range(num_c):
