@@ -72,7 +72,40 @@ automatically. Passing a conflicting `num_speculative_tokens` raises a
   (`PCP > 1` / `DCP > 1`), multi-ubatch execution, KV transfer connectors, and
   path-dependent sampling parameters (e.g., frequency/presence/repetition
   penalties) fail closed.
-- **Fixed-budget mode**: On this slice alone (`#73224`), combining
-  `dspark_tree_num_drafts` with `enable_adaptive_verification=true` is rejected
-  at startup; adaptive tree verification is layered on top in a dedicated
-  follow-up.
+- **Adaptive tree verification**: Combine `dspark_tree_num_drafts` with
+  `enable_adaptive_verification: true` to trim verified tree prefixes across
+  concurrency and sampling regimes. Adaptive tree verification requires
+  `FULL`-capable varlen decode graphs and an effective Markov candidate pool
+  size `<= 64`.
+
+## Adaptive Tree Verification
+
+Fixed-width tree speculation verifies all `M` draft nodes for every request,
+which can improve low-concurrency latency on memory-bound regimes but increases
+verification and deferred KV-commit cost under high concurrency or
+high-temperature sampling.
+
+Enabling [adaptive verification](adaptive_verification.md) alongside tree
+speculation scores each candidate node by its calibrated root-to-node survival
+probability (`IS_CUMULATIVE` mode), trims requests to connected ancestor-closed
+prefixes using the 2D live cost surface (including deferred KV-commit cost),
+and updates a two-bank (greedy vs. stochastic) FP32 online IRLS calibrator
+using 64-bit on-path ancestor bitmaps so unreachable subtrees under rejected
+parents are never mislabeled:
+
+```bash
+vllm serve Qwen/Qwen3-8B \
+  --attention-config '{"backend": "TRITON_ATTN"}' \
+  --speculative-config '{
+    "method": "dspark",
+    "model": "deepseek-ai/dspark_qwen3_8b_block7",
+    "dspark_tree_num_drafts": 15,
+    "enable_adaptive_verification": true
+  }'
+```
+
+When `data_parallel_size == 1`, cost-driven draft bypassing (`skip_drafts`) can
+also skip drafting if verification-only decoding beats any positive tree
+budget. Under `data_parallel_size > 1`, ranks vote on `tree_verify` agreement
+to remain in synchronized `FULL` graphs, falling back to `PIECEWISE` or eager
+execution when ranks disagree on tree verification mode.

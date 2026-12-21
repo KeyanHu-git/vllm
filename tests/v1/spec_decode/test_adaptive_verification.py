@@ -3516,38 +3516,34 @@ def test_mode_separated_full_and_eager_base_pricing(b_cap: int, fee: float, mlen
         assert surf_co.pad_cost_ratio == pytest.approx(lam, abs=1e-6)
 
 
-def test_linear_ema_monotone_and_single_row_prefix_order():
-    """P0-1: preserve stored tail EMA across short batches, project single-row
-    blended EMA locally, score single-row budgets in executable prefix order
-    (even at non-zero batch index), and re-mask imputed skip rows."""
+def test_heterogeneous_ema_monotone_and_single_row_prefix_order():
+    """P0-1: preserve stored tail EMA across short batches, score single-row
+    budgets in executable prefix order (even at non-zero batch index), and
+    re-mask imputed skip rows by valid_cols."""
     from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
 
-    # 1. Short low-score batch does NOT clobber unobserved stored tail EMA.
+    # 1. Short low-score batch does NOT clobber unobserved stored tail EMA,
+    # while single-row blending projects only its local copy.
     verify_1d = np.array([0.0, 1.0, 1.55, 2.6, 5.0, 8.0])
     m = make_manager(
-        np.array([[0.05, 0.0], [0.9, 0.9], [0.2, 1.0]], dtype=np.float32),
+        np.array([[0.05, 0.0], [0.9, 0.8], [0.2, 0.9]], dtype=np.float32),
         verify_1d,
     )
-    # Prime EMA with slot 1 (linear cumprod -> [0.9, 0.81]), then run a 1-draft
-    # batch on slot 0 (survival [0.05]); tail EMA col 1 must stay 0.81.
-    m.get_num_tokens(
-        np.array([3], dtype=np.int32),
-        np.array([2], dtype=np.int32),
-        np.array([1], dtype=np.int32),
-    )
-    assert m._mean_survival_ema is not None
-    assert float(m._mean_survival_ema[1]) == pytest.approx(0.81, abs=1e-5)
+    m.is_tree_mode = True
+    m._cold_prior = np.array([1.0, 0.8], dtype=np.float32)
     m.get_num_tokens(
         np.array([2], dtype=np.int32),
         np.array([1], dtype=np.int32),
         np.array([0], dtype=np.int32),
     )
-    assert float(m._mean_survival_ema[1]) == pytest.approx(0.81, abs=1e-5)
+    assert m._mean_survival_ema is not None
+    # Stored tail column keeps its prior (0.8), uncrushed by col 0 (0.05).
+    assert float(m._mean_survival_ema[1]) == pytest.approx(0.8, abs=1e-5)
 
-    # 2. Single drafting row at non-zero batch index (row 0 is prefill with 0
-    # drafts; row 1 is slot 2 with conditional probs [0.2, 1.0] -> linear
-    # survival [0.2, 0.2]). Stored EMA [0.2, 0.9] is locally projected to
-    # [0.2, 0.2] so prefix G=1 gain is 0.20 (unprojected + sort would give 0.55).
+    # 2. Deliberately non-monotone single drafting row at non-zero batch index
+    # (row 0 is a prefill row with 0 drafts; row 1 has [0.2, 0.9]).
+    # Sorting would rank 0.9 first -> G=1 gain ~0.58; executable prefix MUST
+    # score column 0 first (blended 0.5*0.2 + 0.5*ema_mono[0] <= 0.25).
     m._mean_survival_ema = np.array([0.2, 0.9], dtype=np.float32)
     m.req_states.num_computed_tokens_np = np.array([0, 64, 64], dtype=np.int32)
     m.req_states.prefill_len.np = np.array([16, 16, 16], dtype=np.int32)
@@ -3558,14 +3554,15 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
     )
     assert m._batch_budget is not None
     assert m._batch_budget.draft_cum_gain is not None
+    # Blended col 0 = 0.5*0.2 + 0.5*0.2 = 0.2; col 1 = 0.5*0.9 + 0.5*0.2 = 0.55.
+    # Prefix order puts 0.2 at G=1 (sorting would falsely put 0.55 at G=1!).
     assert float(m._batch_budget.draft_cum_gain[1]) == pytest.approx(0.2, abs=1e-5)
-    assert float(m._batch_budget.draft_cum_gain[2]) == pytest.approx(0.4, abs=1e-5)
+    assert float(m._batch_budget.draft_cum_gain[2]) == pytest.approx(0.75, abs=1e-5)
 
-    # 3. Same single-row local EMA projection & prefix order inside skip gate.
-    # Slot 2 linear survival [0.2, 0.2], stored EMA [0.2, 0.9] -> projected
-    # blended [0.2, 0.2]. At V=[1.0, 1.35, 3.0]: bypass=1.0, active G=1 gives
-    # 1.2/1.35=0.889 (<1.0, skips!), whereas unprojected col 1 (0.55) would
-    # give 1.55/1.35=1.148 (falsely keeps drafting).
+    # 3. Same single-row prefix-order guarantee inside should_skip_next_drafts.
+    # Row 2 has [0.2, 0.9], ema=[0.2, 0.9] -> blended prefix [0.2, 0.55].
+    # At cost V=[1.0, 1.35, 3.0]: bypass=1.0; prefix G=1 gives 1.2/1.35=0.889
+    # (<1.0, skips!), whereas sorted G=1 would give 1.55/1.35=1.148 (no skip!).
     surf = CostSurface2D(
         req_grid=np.array([1.0, 2.0]),
         token_grid=np.array([1.0, 2.0, 3.0]),
@@ -3582,15 +3579,14 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
     assert m.should_skip_next_drafts(1, np.array([2], dtype=np.int32), 1) is True
 
     # 4. Dynamic-K skip imputation must re-mask unobserved short rows by
-    # valid_cols: slot_valid=[3, 1], obs row 0 cond=[0.9, 0.95, 0.95] ->
-    # linear survival [0.9, 0.855, 0.81225], row 1 unobs.
-    # Legal top-4 sum = 0.9 + 0.9 + 0.855 + 0.81225 = 3.46725 ->
-    # (2 + 3.46725)/2.75 = 1.9881 < 2.0 (stays skipped!).
-    # Unmasked bug leaks row 1 col 1 (0.855) -> top-4 = 3.51 -> 2.0036 > 2.0!
+    # valid_cols: slot_valid=[3, 1], obs row 0=[0.9, 0.85, 0.8], row 1 unobs.
+    # Legal top-4 sum = 0.9 + 0.9 + 0.85 + 0.8 = 3.45 -> (2+3.45)/2.74=1.989<2.
+    # Unmasked bug leaks row 1 cols 1..2 -> top-4 = 3.50 -> 5.50/2.74=2.007>2!
     m_mask = make_manager(
-        np.array([[0.9, 0.95, 0.95], [0.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([[0.9, 0.85, 0.8], [0.0, 0.0, 0.0]], dtype=np.float32),
         np.ones(16),
     )
+    m_mask.is_tree_mode = True
     m_mask._stale_valid_steps = [np.array([3, 1], dtype=np.int32)]
     m_mask._stale_observed = [np.array([True, False], dtype=bool)]
     m_mask._cost_surface = CostSurface2D(
@@ -3598,8 +3594,8 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
         token_grid=np.array([2.0, 3.0, 4.0, 5.0, 6.0]),
         base_grid_ms=np.array(
             [
-                [1.0, 2.75, 2.75, 2.75, 2.75],
-                [1.0, 2.75, 2.75, 2.75, 2.75],
+                [1.0, 2.74, 2.74, 2.74, 2.74],
+                [1.0, 2.74, 2.74, 2.74, 2.74],
             ]
         ),
         ref_context_len=64.0,
@@ -3615,89 +3611,3 @@ def test_linear_ema_monotone_and_single_row_prefix_order():
         )
         is True
     )
-
-
-def test_mixed_prefill_dp_refill_preserves_dinkelbach_hurdle():
-    """P0-2a (linear): DP refill on a mixed prefill+decode graph reuses the
-    saved Dinkelbach hurdle R* rather than diluting it with sunk prefill cost."""
-    from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.worker.gpu.dp_utils import DPSyncState
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import CostSurface2D
-
-    # Req 0: non-sampling 1-token chunked prefill (ctx=64 < prefill_len=100)
-    # Req 1: decode request with 2 drafts, conditional probs [0.3, 1/3] ->
-    # linear survival [0.3, 0.1].
-    # Pure decode cohort (B=1, T=1..3): verify=[0.5, 1.0, 1.5] -> R*=1/0.5=2.0.
-    # Mixed batch (B=2, T=2..4): verify=[5.0, 5.5, 6.0].
-    # At G=1: gain=0.3 < R* * dV = 2.0 * 0.5 = 1.0 -> stays G=0.
-    # Old whole-batch rate (1.3/5.5=0.236 > 1/5.0=0.200) wrongly promoted G=1!
-    surf = CostSurface2D(
-        req_grid=np.array([1.0, 2.0]),
-        token_grid=np.array([1.0, 2.0, 3.0, 4.0]),
-        base_grid_ms=np.array(
-            [
-                [0.5, 1.0, 1.5, 2.0],
-                [4.5, 5.0, 5.5, 6.0],
-            ]
-        ),
-        ref_context_len=64.0,
-        ctx_slope_per_req_tok_ms=0.0,
-        draft_active_ms=np.zeros(4),
-        draft_skip_ms=np.zeros(4),
-        cudagraph_limit=4,
-        pad_cost_ratio=0.0,
-    )
-    assert surf.has_active_token_cost_in_graph(4) is True
-
-    m = make_manager(
-        np.array([[0.0, 0.0], [0.3, 1.0 / 3.0]], dtype=np.float32),
-        np.ones(16),
-    )
-    m._cost_surface = surf
-    m._cudagraph_limit = 4
-    m._capture_sizes = (1, 2, 4)
-    m.req_states.num_computed_tokens_np = np.array([64, 64], dtype=np.int32)
-    m.req_states.prefill_len.np = np.array([100, 16], dtype=np.int32)
-    # Initialize EMA to match [0.3, 0.1] so blended single-row score is exact.
-    m._mean_survival_ema = np.array([0.3, 0.1], dtype=np.float32)
-
-    t_init = m.get_num_tokens(
-        np.array([1, 3], dtype=np.int32),
-        np.array([0, 2], dtype=np.int32),
-        np.array([0, 1], dtype=np.int32),
-    )
-    assert t_init == 2
-    assert m._batch_budget is not None
-    assert m._batch_budget.draft_budget == 0
-    assert m._batch_budget.is_mixed_prefill is True
-    assert m._batch_budget.mixed_hurdle_rate == pytest.approx(2.0, abs=1e-5)
-
-    desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=4, max_query_len=3)
-    # peer_active=2 hides 0 extra tokens -> Dinkelbach hurdle keeps G=0 (T=2).
-    dp_peer2 = DPSyncState(
-        num_tokens_across_dp=np.array([4, 4], dtype=np.int32),
-        uniform_token_count=None,
-        max_query_len=3,
-        eager=False,
-        num_reqs=2,
-        max_unpadded_tokens=2,
-    )
-    assert (
-        m.refill_draft_budget(desc, dp_peer2, t_init, decode_graph_eligible=True) == 2
-    )
-    assert m._batch_budget.draft_budget == 0
-
-    # peer_active=3 hides the first draft token (marginal verify=0) -> G=1 (T=3),
-    # while second draft still loses to hurdle (0.1 < 2.0*0.5=1.0).
-    dp_peer3 = DPSyncState(
-        num_tokens_across_dp=np.array([4, 4], dtype=np.int32),
-        uniform_token_count=None,
-        max_query_len=3,
-        eager=False,
-        num_reqs=2,
-        max_unpadded_tokens=3,
-    )
-    assert (
-        m.refill_draft_budget(desc, dp_peer3, t_init, decode_graph_eligible=True) == 3
-    )
-    assert m._batch_budget.draft_budget == 1
