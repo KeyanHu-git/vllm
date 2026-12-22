@@ -932,6 +932,24 @@ class TritonAttentionImpl(AttentionImpl):
         self._tree_k_scratch = self._tree_v_scratch = None
         self._tree_key_cache_ref = self._tree_value_cache_ref = None
 
+    def tree_kv_commit_tensors(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return `(k_tree, v_tree, key_cache, value_cache)` if bound."""
+        if (
+            self._tree_k_scratch is None
+            or self._tree_v_scratch is None
+            or self._tree_key_cache_ref is None
+            or self._tree_value_cache_ref is None
+        ):
+            return None
+        return (
+            self._tree_k_scratch,
+            self._tree_v_scratch,
+            self._tree_key_cache_ref,
+            self._tree_value_cache_ref,
+        )
+
     def commit_accepted_tree_kv(
         self,
         block_table: torch.Tensor,

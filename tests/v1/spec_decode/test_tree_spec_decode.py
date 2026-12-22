@@ -677,9 +677,13 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     class StubCGManager:
         cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
         enable_tree_verify = True
+        graphs_ready = True
 
         def __init__(self):
             self.last_tree_verify = None
+
+        def resolve_effective_loras(self, num_active_loras: int) -> int:
+            return num_active_loras
 
         def dispatch(
             self,
@@ -721,8 +725,8 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     cg_mgr = StubCGManager()
     dp_group_idle = FakeDPGroup(
         [
-            [12, CUDAGraphMode.FULL.value, 12, 12, 0, 1, 0, 2],  # rank 0: tree
-            [12, CUDAGraphMode.FULL.value, 12, 12, 0, 1, 0, 0],  # rank 1: idle dummy
+            [12, 1, 12, 12, 0, 1, 0, 2],  # rank 0: tree
+            [12, 1, 12, 12, 0, 1, 0, 0],  # rank 1: idle dummy
         ]
     )
     with (
@@ -734,9 +738,6 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     ):
         desc, sync = sync_cudagraph_and_dp_padding(
             cg_mgr,
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=12, num_reqs=1
-            ),
             num_tokens=12,
             num_reqs=1,
             uniform_token_count=12,
@@ -754,8 +755,8 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     # Case 2: rank 0 active (tree=2), rank 1 active (ordinary=1) -> eager.
     dp_group_disagree = FakeDPGroup(
         [
-            [12, CUDAGraphMode.FULL.value, 12, 12, 0, 1, 0, 2],
-            [1, CUDAGraphMode.FULL.value, 1, 1, 0, 1, 0, 1],
+            [12, 1, 12, 12, 0, 1, 0, 2],
+            [1, 1, 1, 1, 0, 1, 0, 1],
         ]
     )
     with (
@@ -769,9 +770,6 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
     ):
         desc, sync = sync_cudagraph_and_dp_padding(
             cg_mgr,
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1
-            ),
             num_tokens=1,
             num_reqs=1,
             uniform_token_count=1,
@@ -1387,6 +1385,10 @@ def test_dp_sync_mixed_tree_verify_falls_back_to_piecewise():
     class _FakeCGManager:
         cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
         enable_tree_verify = True
+        graphs_ready = True
+
+        def resolve_effective_loras(self, num_active_loras: int) -> int:
+            return num_active_loras
 
         def dispatch(
             self,
@@ -1412,7 +1414,7 @@ def test_dp_sync_mixed_tree_verify_falls_back_to_piecewise():
         def cpu_all_reduce_(self, tensor: torch.Tensor) -> None:
             # Rank 0 runs tree verify (vote=2), rank 1 runs ordinary decode (vote=1).
             tensor[0, 1] = 8
-            tensor[1, 1] = CUDAGraphMode.FULL.value
+            tensor[1, 1] = 1
             tensor[2, 1] = 1
             tensor[3, 1] = 1
             tensor[4, 1] = 0
@@ -1427,12 +1429,6 @@ def test_dp_sync_mixed_tree_verify_falls_back_to_piecewise():
         dp_mod.should_skip_dp_coordination = lambda: False
         desc, state = dp_mod.sync_cudagraph_and_dp_padding(
             cudagraph_manager=_FakeCGManager(),
-            desired_batch_desc=BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL,
-                num_tokens=16,
-                num_reqs=1,
-                tree_verify=True,
-            ),
             num_tokens=16,
             num_reqs=1,
             uniform_token_count=16,
@@ -2232,21 +2228,31 @@ def test_is_cumulative_tree_budget_commit_cost_and_live_timing(monkeypatch):
     mgr._kappa_verify = 1.0
     mgr._kappa_commit = 1.0
     mgr._kappa_draft = 1.0
-    slot = SimpleNamespace(
-        verify_start=FakeEvent(0.0),
-        verify_end=FakeEvent(20.0),
-        commit_start=FakeEvent(0.0),
-        commit_end=FakeEvent(2.0 * (0.2 + 0.02 * 2 + 0.01 * 10)),
-        draft_start=FakeEvent(0.0),
-        draft_end=FakeEvent(4.0),
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import _LiveTimingSlot
+    from vllm.v1.worker.gpu.spec_decode.verification_plan import (
+        ProposalMode,
+        VerifyLayout,
+    )
+
+    slot = _LiveTimingSlot(
+        verify_start=FakeEvent(0.0),  # type: ignore[arg-type]
+        verify_end=FakeEvent(20.0),  # type: ignore[arg-type]
+        commit_start=FakeEvent(0.0),  # type: ignore[arg-type]
+        commit_end=FakeEvent(2.0 * (0.2 + 0.02 * 2 + 0.01 * 10)),  # type: ignore[arg-type]
+        draft_start=FakeEvent(0.0),  # type: ignore[arg-type]
+        draft_end=FakeEvent(4.0),  # type: ignore[arg-type]
+        actual_commit_tokens_cpu=torch.tensor([10], dtype=torch.int32),
         pred_verify_ms=10.0,
+        pred_verify_base_ms=10.0,
+        pred_verify_ctx_ms=0.0,
         pred_draft_ms=2.0,
         commit_num_reqs=2,
-        actual_commit_tokens_cpu=torch.tensor([10], dtype=torch.int32),
         skipped_drafts=False,
         verify_recorded=True,
         commit_recorded=True,
         armed=True,
+        verify_layout=VerifyLayout.TREE,
+        proposal_mode=ProposalMode.TREE,
     )
     mgr._poll_live_timing_slot(slot)
     assert mgr._kappa_verify == pytest.approx(1.057, abs=2e-3)
@@ -2653,6 +2659,11 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
     )
 
     class _StubCgm:
+        graphs_ready = True
+
+        def resolve_effective_loras(self, num_active_loras: int) -> int:
+            return num_active_loras
+
         def dispatch(self, num_reqs, num_tokens, uniform_token_count, **kwargs):
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.FULL,
@@ -2675,9 +2686,6 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         dp_utils.should_skip_dp_coordination = lambda: False
         desc_active, sync_active = dp_utils.sync_cudagraph_and_dp_padding(
             _StubCgm(),
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=12, num_reqs=1, tree_verify=True
-            ),
             num_reqs=1,
             num_tokens=12,
             uniform_token_count=12,
@@ -2690,6 +2698,11 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
         assert sync_active is not None and sync_active.tree_verify is True
 
         class _PiecewiseCgm:
+            graphs_ready = True
+
+            def resolve_effective_loras(self, num_active_loras: int) -> int:
+                return num_active_loras
+
             def dispatch(self, num_reqs, num_tokens, uniform_token_count, **kwargs):
                 return BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.PIECEWISE,
@@ -2701,12 +2714,6 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
 
         desc_pw, sync_pw = dp_utils.sync_cudagraph_and_dp_padding(
             _PiecewiseCgm(),
-            BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.PIECEWISE,
-                num_tokens=24,
-                num_reqs=2,
-                tree_verify=False,
-            ),
             num_reqs=2,
             num_tokens=24,
             uniform_token_count=None,
@@ -2918,6 +2925,8 @@ def test_tree_av_dp_probe_voting_probe_cleanup_and_mixed_prefill_planning():
     mgr.num_bonus_tokens = 1
     mgr._max_total_logits = 64
     mgr._stale_idx = 0
+    mgr._gpu_valid_steps = np.full(2, 3, dtype=np.int32)
+    mgr._stale_valid_steps = [np.full(2, 3, dtype=np.int32)]
     mgr._stale_confidences = [
         SimpleNamespace(
             np=np.array(
@@ -3890,6 +3899,10 @@ def test_dp_forced_tree_zero_pricing_and_uniform_probe_wake():
         mgr._stale_confidences = [SimpleNamespace(np=confs)]  # type: ignore[list-item]
         mgr._stale_synced = [True]
         mgr._stale_observed = [np.ones(confs.shape[0], dtype=np.bool_)]
+        mgr._gpu_valid_steps = np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        mgr._stale_valid_steps = [
+            np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        ]
         mgr._stale_idx = 0
         mgr.req_states = SimpleNamespace(
             req_id_to_index={"r0": 0, "r1": 1},
@@ -4053,6 +4066,8 @@ def test_estimator_clear_slot_invalidates_valid_and_probe_rotation(monkeypatch):
     )
     mgr._stale_confidences = [SimpleNamespace(np=confs)]  # type: ignore[list-item]
     mgr._stale_synced = [True]
+    mgr._gpu_valid_steps = np.full(3, 2, dtype=np.int32)
+    mgr._stale_valid_steps = [np.full(3, 2, dtype=np.int32)]
     mgr._stale_idx = 0
     mgr._batch_draft_capacity = torch.zeros(3, dtype=torch.int32)
     mgr._cu_num_logits = torch.zeros(4, dtype=torch.int32)
@@ -4290,6 +4305,10 @@ def test_tree_dp_refill_mixed_and_commit_objectives(monkeypatch):
         )
         mgr._stale_confidences = [SimpleNamespace(np=confs)]  # type: ignore[list-item]
         mgr._stale_synced = [True]
+        mgr._gpu_valid_steps = np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        mgr._stale_valid_steps = [
+            np.full(confs.shape[0], confs.shape[1], dtype=np.int32)
+        ]
         mgr._stale_idx = 0
         mgr.cost_tables = (np.zeros(5), np.ones(16))
         mgr._cost_surface = surface

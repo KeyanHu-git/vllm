@@ -477,6 +477,8 @@ def test_dspark_pcp_dummy_run_resets_block_tables(monkeypatch):
     speculator.draft_kv_cache_group_id = 0
     speculator.draft_kv_cache_group_ids = []
     speculator.draft_tokens = torch.zeros((4, 4), dtype=torch.int32)
+    speculator.tree_acceptance_estimator = None
+    speculator.chain_acceptance_estimator = None
     speculator.block_tables = SimpleNamespace(
         get_dummy_block_tables=lambda n: dummy_calls.append(n)
     )

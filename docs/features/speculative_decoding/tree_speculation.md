@@ -56,22 +56,32 @@ automatically. Passing a conflicting `num_speculative_tokens` raises a
   as DiffKV or RDNA overrides do not inherit opt-in) and an `AttentionImplBase`
   implementation providing the four deferred-commit methods
   (`validate_spec_tree_verify`, `tree_scratch_bytes`, `allocate_tree_scratch`,
-  `commit_accepted_tree_kv`). Composite or delegating multi-variant attention
-  implementations are rejected. Target models must use a `ModelState` subclass
-  that explicitly declares `supports_spec_tree_verify = True` in its own class
-  namespace (`DefaultModelState`; hybrid recurrent/Mamba models fail closed).
+  `commit_accepted_tree_kv`), unless the model state explicitly opts into
+  model-level grouped tree KV management (`supports_model_level_tree_kv = True`,
+  implementing `validate_tree_kv`, `tree_kv_scratch_bytes`,
+  `allocate_tree_kv_scratch`, and `commit_accepted_tree_kv`).
+  Composite or delegating multi-variant attention implementations without
+  model-level grouped KV support are rejected. Target models must use a
+  `ModelState` subclass that explicitly declares
+  `supports_spec_tree_verify = True` in its own class namespace
+  (`DefaultModelState`; hybrid recurrent/Mamba models fail closed).
 - **Attention backend envelope (CUDA `TRITON_ATTN`)**: Causal decoder attention
   with unquantized FP16/BF16 KV cache; no attention sinks, KV sharing, ALiBi,
-  or R-SWA.
+  or R-SWA. Decode-only tree backends that do not support mixed prefill+tree
+  batches can declare `supports_mixed_prefill_tree_verify = False` so adaptive
+  verification proactively routes continuing chunked prefills to ordinary
+  `CHAIN` verification instead of dropping decode drafts.
 - **Drafter, parallelism, and sampling constraints**: Requires a DSpark
   checkpoint with a trained `block_size` and non-recurrent Markov head
   (`draft_sample_method` must remain deterministic,
   `rejection_sample_method="standard"`, no `dspark_draft_topk`). Watermarking,
-  batch-sharded sampling, custom logits processors, custom samplers, structured
-  outputs, pipeline parallelism (`PP > 1`), prefill/decode context parallelism
-  (`PCP > 1` / `DCP > 1`), multi-ubatch execution, KV transfer connectors, and
-  path-dependent sampling parameters (e.g., frequency/presence/repetition
-  penalties) fail closed.
+  batch-sharded sampling, custom logits processors, custom samplers,
+  structured outputs, pipeline parallelism (`PP > 1`), prefill/decode context
+  parallelism (`PCP > 1` / `DCP > 1`), multi-ubatch execution, KV transfer
+  connectors, and path-dependent sampling parameters (e.g.,
+  frequency/presence/repetition penalties) fail closed at request validation
+  (and the worker verification planner additionally routes any grammar-bearing
+  batch to ordinary causal `CHAIN` / `ORDINARY_ZERO` verification defensively).
 - **Adaptive tree verification**: Combine `dspark_tree_num_drafts` with
   `enable_adaptive_verification: true` to trim verified tree prefixes across
   concurrency and sampling regimes. Adaptive tree verification requires
@@ -104,8 +114,17 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-When `data_parallel_size == 1`, cost-driven draft bypassing (`skip_drafts`) can
-also skip drafting if verification-only decoding beats any positive tree
-budget. Under `data_parallel_size > 1`, ranks vote on `tree_verify` agreement
-to remain in synchronized `FULL` graphs, falling back to `PIECEWISE` or eager
-execution when ranks disagree on tree verification mode.
+Combining adaptive tree verification with a dual-mode DSpark drafter enables
+unified `{TREE, CHAIN, SKIP}` proposal selection on the live 2D cost surface
+(including per-mode target verification, deferred KV commit, and head drafting
+costs). When concurrency or tree-verification slope rises to the point where
+ordinary linear chain drafting (`CHAIN`) or bypassing drafting (`SKIP`) delivers
+higher global useful tokens per millisecond, vLLM smoothly switches modes
+without dropping out of `FULL` CUDA graphs (using split backbone + lightweight
+head subgraphs and a widened drafter request grid). Under
+`data_parallel_size > 1`, all ranks coordinate `{TREE, CHAIN, SKIP}` mode
+selection and `tree_verify` graph compatibility in a single CPU metadata
+all-reduce (`sum(Y) / max(W)` with hysteresis), keeping synchronized `FULL`
+graphs and uniform MoE/EP collective schedules. Use `VLLM_SPEC_DECODE_MODE`
+(`auto`, `tree`, `chain`, or `skip`) to inspect or override the automatic mode
+policy.

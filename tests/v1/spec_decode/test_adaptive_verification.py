@@ -15,15 +15,22 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
 from vllm.v1.worker.gpu.spec_decode import draft_early_exit as early_exit_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     UndraftedConfidence,
+    _LiveTimingSlot,
     assign_draft_token_budget,
     fill_undrafted,
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
+)
+from vllm.v1.worker.gpu.spec_decode.verification_plan import (
+    ProposalMode,
+    VerifyLayout,
 )
 
 
@@ -38,6 +45,8 @@ def make_manager(
     manager._stale_synced = [True]
     manager._gpu_confidence_observed = np.ones(num_reqs, dtype=np.bool_)
     manager._stale_observed = [np.ones(num_reqs, dtype=np.bool_)]
+    manager._gpu_valid_steps = np.full(num_reqs, num_steps, dtype=np.int32)
+    manager._stale_valid_steps = [np.full(num_reqs, num_steps, dtype=np.int32)]
     manager._stale_idx = 0
     manager.req_states = SimpleNamespace(
         num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
@@ -57,7 +66,10 @@ def make_manager(
 def single_rank_tp_group(monkeypatch):
     """In-process tests have no TP group: its broadcasts return their input."""
     group = SimpleNamespace(
-        broadcast_object=lambda obj, src=0: obj, broadcast=lambda t, src=0: t
+        rank_in_group=0,
+        world_size=1,
+        broadcast_object=lambda obj, src=0: obj,
+        broadcast=lambda t, src=0: t,
     )
     monkeypatch.setattr(adaptive_module, "get_tp_group", lambda: group)
 
@@ -317,7 +329,14 @@ def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
         max_total_logits=16,
         max_concurrent_batches=2,
     )
-    batch = SimpleNamespace(num_reqs=2, idx_mapping=torch.arange(2, device=device))
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.arange(2, device=device),
+        idx_mapping_np=np.arange(2, dtype=np.int32),
+        num_computed_tokens_np=np.zeros(2, dtype=np.int32),
+        num_scheduled_tokens=np.ones(2, dtype=np.int32),
+        prefill_len_np=np.zeros(2, dtype=np.int32),
+    )
 
     def record_and_read(step: int) -> list[float]:
         probs = torch.full((2, 1), step / 10, dtype=torch.float32, device=device)
@@ -463,6 +482,9 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
         num_reqs=2,
         idx_mapping=torch.arange(2, device=device),
         idx_mapping_np=np.arange(2),
+        num_computed_tokens_np=np.zeros(2, dtype=np.int32),
+        num_scheduled_tokens=np.ones(2, dtype=np.int32),
+        prefill_len_np=np.zeros(2, dtype=np.int32),
     )
     probs = torch.tensor([[0.8, 0.0], [0.6, 0.4]], device=device)
     for _ in range(3):
@@ -567,11 +589,25 @@ def test_refill_draft_budget_limits(graph_tokens, max_total_logits, expected_bud
     )
     assert num_tokens == 2
 
-    batch_desc = SimpleNamespace(
-        cg_mode=CUDAGraphMode.FULL, max_query_len=3, num_tokens=graph_tokens
+    batch_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=graph_tokens,
+        num_reqs=2,
+        max_query_len=3,
+        tree_verify=False,
+    )
+    dp_sync = DPSyncState(
+        num_tokens_across_dp=torch.tensor(
+            [graph_tokens, graph_tokens], dtype=torch.int32
+        ),
+        uniform_token_count=None,
+        max_query_len=3,
+        eager=False,
+        num_reqs=2,
+        max_unpadded_tokens=0,
     )
     num_tokens = manager.refill_draft_budget(
-        batch_desc, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+        batch_desc, dp_sync, num_tokens, decode_graph_eligible=True
     )
     assert num_tokens == 2 + expected_budget
     assert manager._batch_budget is not None
@@ -821,16 +857,24 @@ def test_live_ema_nonblocking_query_and_outlier_filtering():
         def elapsed_time(self, other: "FakeEvent") -> float:
             return other._elapsed_ms
 
-    slot = SimpleNamespace(
-        verify_start=FakeEvent(True, 0.0),
-        verify_end=FakeEvent(False, 20.0),
-        draft_start=FakeEvent(True, 0.0),
-        draft_end=FakeEvent(False, 2.0),
+    slot = _LiveTimingSlot(
+        verify_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        verify_end=FakeEvent(False, 20.0),  # type: ignore[arg-type]
+        commit_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        commit_end=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        draft_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+        draft_end=FakeEvent(False, 2.0),  # type: ignore[arg-type]
+        actual_commit_tokens_cpu=torch.zeros(1, dtype=torch.int32),
         pred_verify_ms=10.0,
+        pred_verify_base_ms=10.0,
+        pred_verify_ctx_ms=0.0,
         pred_draft_ms=2.0,
         skipped_drafts=False,
         verify_recorded=True,
+        commit_recorded=False,
         armed=True,
+        verify_layout=VerifyLayout.TREE,
+        proposal_mode=ProposalMode.TREE,
     )
     # 1. Unready slot drops cleanly without incrementing step count or blocking.
     manager._poll_live_timing_slot(slot)
@@ -952,7 +996,11 @@ def test_skip_drafts_probe_wake_flushes_confidence_ring(monkeypatch):
         np.ones(4, dtype=np.bool_),
         np.ones(4, dtype=np.bool_),
     ]
-    manager._stale_valid_steps = [2, 2]
+    manager._gpu_valid_steps = np.full(4, 2, dtype=np.int32)
+    manager._stale_valid_steps = [
+        np.full(4, 2, dtype=np.int32),
+        np.full(4, 2, dtype=np.int32),
+    ]
     manager._confidence_probs = torch.full((4, 2), 0.01, dtype=torch.float32)
     manager._copy_stream = _NoopStream()  # type: ignore[assignment]
     manager._cost_surface = adaptive_module.CostSurface2D(
@@ -1035,16 +1083,24 @@ def _tp_live_ema_worker(rank: int, world_size: int, store: str) -> None:
     manager._active_live_slot = None
     manager._live_slots = (
         [
-            SimpleNamespace(
-                verify_start=FakeEvent(True, 0.0),
-                verify_end=FakeEvent(True, 2.0),
-                draft_start=FakeEvent(True, 0.0),
-                draft_end=FakeEvent(True, 1.0),
+            _LiveTimingSlot(
+                verify_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                verify_end=FakeEvent(True, 2.0),  # type: ignore[arg-type]
+                commit_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                commit_end=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                draft_start=FakeEvent(True, 0.0),  # type: ignore[arg-type]
+                draft_end=FakeEvent(True, 1.0),  # type: ignore[arg-type]
+                actual_commit_tokens_cpu=torch.zeros(1, dtype=torch.int32),
                 pred_verify_ms=1.0,
+                pred_verify_base_ms=1.0,
+                pred_verify_ctx_ms=0.0,
                 pred_draft_ms=1.0,
                 skipped_drafts=False,
                 verify_recorded=True,
+                commit_recorded=False,
                 armed=True,
+                verify_layout=VerifyLayout.TREE,
+                proposal_mode=ProposalMode.TREE,
             )
         ]
         if rank == 0
@@ -1558,6 +1614,11 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     manager._pending_resets = [[], []]
     manager._stale_synced = [True, True]
     manager._stale_observed = [np.ones(4, dtype=np.bool_), np.ones(4, dtype=np.bool_)]
+    manager._gpu_valid_steps = np.full(4, 4, dtype=np.int32)
+    manager._stale_valid_steps = [
+        np.full(4, 4, dtype=np.int32),
+        np.full(4, 4, dtype=np.int32),
+    ]
     manager._stale_idx = 0
     manager._confidence_probs = torch.ones((4, 4), dtype=torch.float32)
     manager._copy_stream = _FakeStream()  # type: ignore[assignment]
@@ -1579,6 +1640,10 @@ def test_lazy_stale_confidence_sync_and_add_request_race_safety(monkeypatch):
     class _FakeBatch:
         num_reqs = 1
         idx_mapping = torch.tensor([0], dtype=torch.int64)
+        idx_mapping_np = np.array([0], dtype=np.int32)
+        num_computed_tokens_np = np.zeros(1, dtype=np.int32)
+        num_scheduled_tokens = np.ones(1, dtype=np.int32)
+        prefill_len_np = np.zeros(1, dtype=np.int32)
 
     probs = torch.full((1, 4), 0.5)
     manager.record_confidences(probs, _FakeBatch())  # type: ignore[arg-type]
@@ -2128,7 +2193,8 @@ def test_bypass_cohort_turnover_dynamic_k_and_swa_per_req_clamping(monkeypatch):
     obs_mgr._stale_synced = [True]
     obs_mgr._gpu_confidence_observed = np.zeros(3, dtype=np.bool_)
     obs_mgr._stale_observed = [np.zeros(3, dtype=np.bool_)]
-    obs_mgr._stale_valid_steps = [4]
+    obs_mgr._gpu_valid_steps = np.full(3, 4, dtype=np.int32)
+    obs_mgr._stale_valid_steps = [np.full(3, 4, dtype=np.int32)]
     obs_mgr._confidence_probs = torch.ones((3, 4), dtype=torch.float32)
     obs_mgr._copy_stream = _St()  # type: ignore[assignment]
     # row 0: decode (64+1>=16), row 1: final prefill (8+8>=16), row 2: chunk (0+8<16)
@@ -2146,7 +2212,7 @@ def test_bypass_cohort_turnover_dynamic_k_and_swa_per_req_clamping(monkeypatch):
         num_written_steps=2,
     )
     assert obs_mgr._stale_observed[0].tolist() == [True, True, False]
-    assert obs_mgr._stale_valid_steps[0] == 2
+    assert obs_mgr._stale_valid_steps[0].tolist() == [2, 2, 2]
 
 
 def test_dynamic_k_stale_tail_zero_verify_wake_and_unreachable_tail_cap():
@@ -2158,8 +2224,8 @@ def test_dynamic_k_stale_tail_zero_verify_wake_and_unreachable_tail_cap():
     c_one = np.array([[0.8, 1.0, 1.0], [0.8, 1.0, 1.0]], dtype=np.float32)
     m_zero = make_manager(c_zero, verify_1d)
     m_one = make_manager(c_one, verify_1d)
-    m_zero._stale_valid_steps = [1]
-    m_one._stale_valid_steps = [1]
+    m_zero._stale_valid_steps = [np.full(2, 1, dtype=np.int32)]
+    m_one._stale_valid_steps = [np.full(2, 1, dtype=np.int32)]
     sched_toks = np.array([4, 4], dtype=np.int32)
     sched_drafts = np.array([3, 3], dtype=np.int32)
     slots = np.array([0, 1], dtype=np.int32)
@@ -2415,8 +2481,8 @@ def test_two_regime_serial_split_kv_cliff_and_swa_mid_anchor():
     from full-attention layers across heterogeneous head dimensions."""
     from vllm.v1.worker.gpu.async_utils import StepTimingSample
     from vllm.v1.worker.gpu.spec_decode.cost_surface import (
-        _update_kappa_pair_ema,
         build_cost_surface_2d,
+        update_kappa_pair_ema,
     )
 
     # Synthetic 50-SWA(1024) + 10-Full model with a 5.5x FA4 Split-KV cliff at T_cg>=8
@@ -2476,11 +2542,11 @@ def test_two_regime_serial_split_kv_cliff_and_swa_mid_anchor():
     assert v_64k_b2[6] > v_64k_b2[2] + 7.0
 
     # 2-factor EMA decouples token compute vs long-context KV cleanly.
-    kb, kc = _update_kappa_pair_ema(
+    kb, kc = update_kappa_pair_ema(
         1.0, 1.0, actual_ms=10.0, pred_base_ms=20.0, pred_ctx_ms=0.0
     )
     assert kb < 1.0 and kc == pytest.approx(1.0)
-    kb2, kc2 = _update_kappa_pair_ema(
+    kb2, kc2 = update_kappa_pair_ema(
         1.0, 1.0, actual_ms=120.0, pred_base_ms=10.0, pred_ctx_ms=50.0
     )
     assert kc2 > kb2 > 1.0
@@ -2718,6 +2784,7 @@ def test_profile_adaptive_verification_mamba_slots_and_cleanup():
             dp_size=1,
             max_model_len=4096,
             speculator=None,
+            spec_tree_inputs=None,
             kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
             compilation_config=SimpleNamespace(
                 static_forward_context={
@@ -2932,7 +2999,13 @@ def test_dp_refill_respects_pad_cost_ratio_and_mixed_dinkelbach_hurdle():
         np.arange(4, dtype=np.int32),
     )
     assert t_chosen == 4  # AV trimmed all drafts (costly linear MoE tokens)
-    desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, max_query_len=4, num_tokens=16)
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=16,
+        num_reqs=4,
+        max_query_len=4,
+        tree_verify=False,
+    )
     # Balanced DP (max_unpadded=4): must NOT undo AV trim!
     dp_bal = DPSyncState(
         num_tokens_across_dp=np.array([16, 16], dtype=np.int32),
@@ -3144,7 +3217,7 @@ def test_dp_refill_continuity_and_unscaled_ema_stability():
 
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.adaptive_verification import CostSurface2D
-    from vllm.v1.worker.gpu.spec_decode.cost_surface import _update_kappa_pair_ema
+    from vllm.v1.worker.gpu.spec_decode.cost_surface import update_kappa_pair_ema
 
     mgr_dp = make_manager(np.full((2, 3), 0.15, dtype=np.float32), np.ones(16))
     mgr_dp._cost_surface = CostSurface2D(
@@ -3166,7 +3239,13 @@ def test_dp_refill_continuity_and_unscaled_ema_stability():
         np.array([0, 1], dtype=np.int32),
     )
     assert t0 == 4
-    desc8 = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, max_query_len=4, num_tokens=8)
+    desc8 = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=8,
+        num_reqs=2,
+        max_query_len=4,
+        tree_verify=False,
+    )
     dp5 = DPSyncState(
         num_tokens_across_dp=np.array([8, 8], dtype=np.int32),
         uniform_token_count=None,
@@ -3181,12 +3260,12 @@ def test_dp_refill_continuity_and_unscaled_ema_stability():
 
     kb, kc = 1.0, 1.0
     for _ in range(100):
-        kb, kc = _update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
-        kb, kc = _update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
     kb_100, kc_100 = kb, kc
     for _ in range(9900):
-        kb, kc = _update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
-        kb, kc = _update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 9.0, 8.0, 2.0)
+        kb, kc = update_kappa_pair_ema(kb, kc, 11.0, 8.0, 2.0)
     assert abs(math.log(kb) / 0.8 - math.log(kc) / 0.2) < 1e-10
     assert kb == pytest.approx(kb_100, abs=1e-5)
     assert kc == pytest.approx(kc_100, abs=1e-5)
@@ -3477,8 +3556,12 @@ def test_mode_separated_full_and_eager_base_pricing(b_cap: int, fee: float, mlen
                 np.array([1, 1, 1], dtype=np.int32),
                 np.array([0, 1, 2], dtype=np.int32),
             )
-            desc = SimpleNamespace(
-                cg_mode=CUDAGraphMode.FULL, num_tokens=8, max_query_len=2
+            desc = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL,
+                num_tokens=8,
+                num_reqs=3,
+                max_query_len=2,
+                tree_verify=False,
             )
             dp = DPSyncState(
                 num_tokens_across_dp=np.array([8, 8], dtype=np.int32),

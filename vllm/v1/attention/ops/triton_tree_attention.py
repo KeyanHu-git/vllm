@@ -344,14 +344,14 @@ def _triton_dual_plane_tree_attn_kernel(
             k_cache_ptr
             + phys_blk[:, None] * kc_stride_b
             + blk_off[:, None].to(tl.int64) * kc_stride_s
-            + h_kv * kc_stride_h
+            + h_kv.to(tl.int64) * kc_stride_h
             + d_offs[None, :]
         )
         v_ptrs = (
             v_cache_ptr
             + phys_blk[:, None] * vc_stride_b
             + blk_off[:, None].to(tl.int64) * vc_stride_s
-            + h_kv * vc_stride_h
+            + h_kv.to(tl.int64) * vc_stride_h
             + d_offs[None, :]
         )
         k_tile = tl.load(k_ptrs, mask=kv_valid[:, None] & d_mask[None, :], other=0.0)
@@ -672,7 +672,7 @@ def _commit_accepted_tree_kv_kernel(
     """Commit ONLY the accepted root-to-leaf path from scratch KV into paged cache."""
     b = tl.program_id(0)
     step = tl.program_id(1)
-    h_kv = tl.program_id(2)
+    h_kv = tl.program_id(2).to(tl.int64)
 
     acc_len = tl.load(path_len_ptr + b).to(tl.int32)
     if step >= acc_len:
@@ -764,6 +764,166 @@ def commit_accepted_tree_kv(
         value_cache.stride(0),
         value_cache.stride(1),
         value_cache.stride(2),
+        block_table,
+        block_table.stride(0),
+        query_start_loc,
+        seq_lens,
+        accepted_path,
+        accepted_path.stride(0),
+        accepted_path_len,
+        BLOCK_SIZE_KV_PAGE=block_size_kv_page,
+        HEAD_DIM=head_dim,
+        HEAD_DIM_P=max(16, triton.next_power_of_2(head_dim)),
+    )
+
+
+@triton.jit(do_not_specialize=["num_layers"])
+def _commit_accepted_tree_kv_batched_kernel(
+    k_tree_ref,  # dtype-only reference for k_tree/v_tree element type
+    k_cache_ref,  # dtype-only reference for k_cache/v_cache element type
+    k_tree_ptrs,  # [num_layers] int64
+    v_tree_ptrs,  # [num_layers] int64
+    k_cache_ptrs,  # [num_layers] int64
+    v_cache_ptrs,  # [num_layers] int64
+    num_layers,
+    kt_stride_t,
+    kt_stride_h,
+    vt_stride_t,
+    vt_stride_h,
+    kc_stride_b,
+    kc_stride_s,
+    kc_stride_h,
+    vc_stride_b,
+    vc_stride_s,
+    vc_stride_h,
+    block_table_ptr,  # [num_reqs_padded, max_blocks] int32
+    bt_stride_r,
+    qsl_ptr,  # [num_reqs_padded + 1] int32
+    seq_lens_ptr,  # [num_reqs_padded] int32
+    path_ptr,  # [num_reqs, max_path_len] int32
+    path_stride_r,
+    path_len_ptr,  # [num_reqs] int32
+    BLOCK_SIZE_KV_PAGE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HEAD_DIM_P: tl.constexpr,
+):
+    """Commit accepted tree path K/V across a homogeneous layer group in 1 launch."""
+    pid0 = tl.program_id(0)
+    b = pid0 // num_layers
+    layer_idx = pid0 - b * num_layers
+    step = tl.program_id(1)
+    h_kv = tl.program_id(2).to(tl.int64)
+
+    acc_len = tl.load(path_len_ptr + b).to(tl.int32)
+    if step >= acc_len:
+        return
+
+    bos = tl.load(qsl_ptr + b).to(tl.int32)
+    eos = tl.load(qsl_ptr + b + 1).to(tl.int32)
+    qlen = eos - bos
+    if qlen <= 0:
+        return
+    seq_len = tl.load(seq_lens_ptr + b).to(tl.int32)
+    prefix_len = tl.maximum(seq_len - qlen, 0)
+
+    node_u = tl.load(path_ptr + b * path_stride_r + step).to(tl.int32)
+    if node_u < 0 or node_u >= qlen:
+        return
+    src_tok = (bos + node_u).to(tl.int64)
+    dst_pos = prefix_len + step
+    blk_idx = dst_pos // BLOCK_SIZE_KV_PAGE
+    blk_off = (dst_pos % BLOCK_SIZE_KV_PAGE).to(tl.int64)
+    phys_blk = tl.load(block_table_ptr + b * bt_stride_r + blk_idx).to(tl.int64)
+    if phys_blk < 0:
+        return
+
+    k_tree_ptr = tl.load(k_tree_ptrs + layer_idx).to(
+        tl.pointer_type(k_tree_ref.dtype.element_ty)
+    )
+    v_tree_ptr = tl.load(v_tree_ptrs + layer_idx).to(
+        tl.pointer_type(k_tree_ref.dtype.element_ty)
+    )
+    k_cache_ptr = tl.load(k_cache_ptrs + layer_idx).to(
+        tl.pointer_type(k_cache_ref.dtype.element_ty)
+    )
+    v_cache_ptr = tl.load(v_cache_ptrs + layer_idx).to(
+        tl.pointer_type(k_cache_ref.dtype.element_ty)
+    )
+
+    d_offs = tl.arange(0, HEAD_DIM_P)
+    d_mask = d_offs < HEAD_DIM
+
+    k_val = tl.load(
+        k_tree_ptr + src_tok * kt_stride_t + h_kv * kt_stride_h + d_offs,
+        mask=d_mask,
+        other=0.0,
+    )
+    v_val = tl.load(
+        v_tree_ptr + src_tok * vt_stride_t + h_kv * vt_stride_h + d_offs,
+        mask=d_mask,
+        other=0.0,
+    )
+    tl.store(
+        k_cache_ptr
+        + phys_blk * kc_stride_b
+        + blk_off * kc_stride_s
+        + h_kv * kc_stride_h
+        + d_offs,
+        k_val.to(k_cache_ptr.dtype.element_ty),
+        mask=d_mask,
+    )
+    tl.store(
+        v_cache_ptr
+        + phys_blk * vc_stride_b
+        + blk_off * vc_stride_s
+        + h_kv * vc_stride_h
+        + d_offs,
+        v_val.to(v_cache_ptr.dtype.element_ty),
+        mask=d_mask,
+    )
+
+
+def commit_accepted_tree_kv_batched(
+    k_tree_ref: torch.Tensor,
+    v_tree_ref: torch.Tensor,
+    key_cache_ref: torch.Tensor,
+    value_cache_ref: torch.Tensor,
+    ptr_table: torch.Tensor,  # [4, L] int64: (k_tree, v_tree, k_cache, v_cache)
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    accepted_path: torch.Tensor,
+    accepted_path_len: torch.Tensor,
+) -> None:
+    """Scatter accepted tree path K/V across homogeneous layers in one launch."""
+    num_reqs = accepted_path.shape[0]
+    max_path_len = accepted_path.shape[1]
+    num_layers = ptr_table.shape[1]
+    if num_reqs <= 0 or max_path_len <= 0 or num_layers <= 0:
+        return
+    num_kv_heads = k_tree_ref.shape[1]
+    head_dim = k_tree_ref.shape[2]
+    block_size_kv_page = key_cache_ref.shape[1]
+
+    grid = (num_reqs * num_layers, max_path_len, num_kv_heads)
+    _commit_accepted_tree_kv_batched_kernel[grid](
+        k_tree_ref,
+        key_cache_ref,
+        ptr_table[0],
+        ptr_table[1],
+        ptr_table[2],
+        ptr_table[3],
+        num_layers,
+        k_tree_ref.stride(0),
+        k_tree_ref.stride(1),
+        v_tree_ref.stride(0),
+        v_tree_ref.stride(1),
+        key_cache_ref.stride(0),
+        key_cache_ref.stride(1),
+        key_cache_ref.stride(2),
+        value_cache_ref.stride(0),
+        value_cache_ref.stride(1),
+        value_cache_ref.stride(2),
         block_table,
         block_table.stride(0),
         query_start_loc,
